@@ -1,0 +1,5 @@
+{
+    "chat.tools.terminal.autoApprove": {
+        "/g/crocker/Park/miniforge3/envs/bioencode/bin/python": true
+    }
+}

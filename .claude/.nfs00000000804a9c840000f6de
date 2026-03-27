@@ -1,0 +1,27 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(nvidia-smi)",
+      "Bash(python -c \"import cv2; print\\(f''OpenCV: {cv2.__version__}''\\)\")",
+      "Bash(conda info --envs)",
+      "Bash(python3 -c \"import cv2; print\\(cv2.__version__\\)\")",
+      "Bash(python3 -c \"import numpy; print\\(numpy.__version__\\)\")",
+      "Bash(python3 -c \"import scipy; print\\(scipy.__version__\\)\")",
+      "Bash(python3 -c \"import skimage; print\\(skimage.__version__\\)\")",
+      "Bash(python -c \"import cv2; print\\(''cv2:'', cv2.__version__\\); import numpy; print\\(''numpy:'', numpy.__version__\\); import torch; print\\(''torch:'', torch.__version__, ''cuda:'', torch.cuda.is_available\\(\\)\\)\")",
+      "Bash(jupyter kernelspec list)",
+      "Bash(conda run -n bioencode python -c \"import cv2; print\\(''cv2:'', cv2.__version__\\); import torch; print\\(''torch:'', torch.__version__, ''cuda:'', torch.cuda.is_available\\(\\)\\); import numpy; print\\(''numpy:'', numpy.__version__\\); import scipy; print\\(''scipy:'', scipy.__version__\\)\")",
+      "Bash(conda run -n bioencode python -c \"import segment_anything; print\\(''SAM''\\)\")",
+      "Bash(conda run -n bioencode python -c \"import skimage; print\\(''skimage:'', skimage.__version__\\)\")",
+      "Bash(conda run -n bioencode python -c \"import rembg; print\\(''rembg''\\)\")",
+      "Bash(conda run -n bioencode python -c \"import ultralytics; print\\(''ultralytics:'', ultralytics.__version__\\)\")",
+      "Bash(conda run -n bioencode python -c \":*)",
+      "Bash(conda run -n bioencode pip list)",
+      "Bash(conda run -n bioencode python -c \"import torch; print\\(''CUDA:'', torch.cuda.is_available\\(\\)\\); print\\(''Devices:'', torch.cuda.device_count\\(\\)\\); print\\(''GPU0:'', torch.cuda.get_device_name\\(0\\) if torch.cuda.is_available\\(\\) else ''N/A''\\); print\\(''Free mem GPU0:'', torch.cuda.mem_get_info\\(0\\)[0]//1024//1024, ''MB''\\); print\\(''Free mem GPU1:'', torch.cuda.mem_get_info\\(1\\)[0]//1024//1024, ''MB''\\)\")",
+      "Bash(conda run -n bioencode pip install segment-anything)",
+      "Bash(conda run -n bioencode --no-banner python -c \":*)",
+      "Bash(conda run:*)",
+      "Bash(echo $GITHUB_TOKEN)"
+    ]
+  }
+}
