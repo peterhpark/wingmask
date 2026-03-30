@@ -24,15 +24,39 @@ Usage:
             cv2.imwrite(f"{name}.jpg", wing.crop)
 """
 
+import logging
 import os
 import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
+logger = logging.getLogger(__name__)
+
+# Silence SAM2's verbose per-image logging
+logging.getLogger("sam2").setLevel(logging.WARNING)
+logging.getLogger("sam2.sam2_image_predictor").setLevel(logging.WARNING)
+
 import cv2
 import numpy as np
 import torch
 from segment_anything import SamPredictor, sam_model_registry
+
+SAM2_AVAILABLE = False
+try:
+    from sam2.build_sam import build_sam2
+    from sam2.sam2_image_predictor import SAM2ImagePredictor
+    SAM2_AVAILABLE = True
+except ImportError:
+    pass
+
+# SAM 2 model configs (model_type → config file mapping)
+# Hydra searches pkg://sam2, so use paths relative to the sam2 package root.
+_SAM2_CONFIGS = {
+    "sam2_hiera_large": "configs/sam2.1/sam2.1_hiera_l.yaml",
+    "sam2_hiera_base_plus": "configs/sam2.1/sam2.1_hiera_b+.yaml",
+    "sam2_hiera_small": "configs/sam2.1/sam2.1_hiera_s.yaml",
+    "sam2_hiera_tiny": "configs/sam2.1/sam2.1_hiera_t.yaml",
+}
 
 
 QUADRANT_NAMES = ("upper_left", "upper_right", "lower_left", "lower_right")
@@ -92,6 +116,170 @@ class SegmentationResult:
     n_wings_found: int
     elapsed_ms: float
     error: Optional[str] = None
+    confidence: float = 1.0
+
+
+# ── Species template library for adaptive feedback ───────────────────
+
+
+class SpeciesTemplateLibrary:
+    """Accumulates per-species, per-quadrant color histogram templates.
+
+    After a first segmentation pass, successful masks are registered.
+    The library then provides a consensus template for each (species, quadrant)
+    pair, which can score candidate masks from a retry pass.
+    """
+
+    def __init__(self, hist_bins: Tuple[int, int] = (18, 8)):
+        self.hist_bins = hist_bins
+        # {species: {quadrant: [hist_vector, ...]}}
+        self._hists: Dict[str, Dict[str, List[np.ndarray]]] = {}
+        # {species: {quadrant: [mask_area, ...]}}
+        self._areas: Dict[str, Dict[str, List[float]]] = {}
+        # Cached consensus templates: {(species, quadrant): hist_vector}
+        self._templates: Dict[Tuple[str, str], np.ndarray] = {}
+
+    @staticmethod
+    def species_from_path(path: str) -> str:
+        """Extract species directory name from image path."""
+        return os.path.basename(os.path.dirname(path))
+
+    def register(
+        self,
+        result: SegmentationResult,
+        image_rgb: Optional[np.ndarray] = None,
+    ) -> None:
+        """Register color histograms from a successful segmentation."""
+        if result.n_wings_found < 3 or result.error is not None:
+            return
+        species = self.species_from_path(result.path)
+        if species not in self._hists:
+            self._hists[species] = {q: [] for q in QUADRANT_NAMES}
+        if species not in self._areas:
+            self._areas[species] = {q: [] for q in QUADRANT_NAMES}
+
+        for qname in QUADRANT_NAMES:
+            wing = result.wings.get(qname)
+            if wing is None:
+                continue
+            # Compute histogram from the crop mask
+            crop_rgb = cv2.cvtColor(wing.crop, cv2.COLOR_BGR2RGB)
+            hsv = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2HSV)
+            mask_u8 = wing.mask.astype(np.uint8)
+            hist = cv2.calcHist(
+                [hsv], [0, 1], mask_u8,
+                list(self.hist_bins), [0, 180, 0, 256],
+            )
+            cv2.normalize(hist, hist)
+            self._hists[species][qname].append(hist.flatten())
+            self._areas[species][qname].append(float(mask_u8.sum()))
+
+        # Invalidate cached templates for this species
+        for q in QUADRANT_NAMES:
+            self._templates.pop((species, q), None)
+
+    def register_batch(self, results: List[SegmentationResult]) -> None:
+        """Register all successful results from a batch."""
+        for r in results:
+            self.register(r)
+
+    def get_template(
+        self, species: str, quadrant: str,
+    ) -> Optional[np.ndarray]:
+        """Return the mean histogram template, or None if < 2 samples."""
+        key = (species, quadrant)
+        if key in self._templates:
+            return self._templates[key]
+        hists = self._hists.get(species, {}).get(quadrant, [])
+        if len(hists) < 2:
+            return None
+        template = np.mean(hists, axis=0).astype(np.float32)
+        cv2.normalize(template, template)
+        self._templates[key] = template
+        return template
+
+    def get_fallback_template(
+        self, species: str, quadrant: str,
+    ) -> Optional[np.ndarray]:
+        """Return a genus-level template if species-level is unavailable."""
+        genus = species.split()[0] if " " in species else species.split("_")[0]
+        # Pool all species in the same genus
+        pooled = []
+        for sp, qhists in self._hists.items():
+            sp_genus = sp.split()[0] if " " in sp else sp.split("_")[0]
+            if sp_genus.lower() == genus.lower():
+                pooled.extend(qhists.get(quadrant, []))
+        if len(pooled) < 3:
+            return None
+        template = np.mean(pooled, axis=0).astype(np.float32)
+        cv2.normalize(template, template)
+        return template
+
+    def get_area_stats(
+        self, species: str, quadrant: str,
+    ) -> Optional[Tuple[float, float]]:
+        """Return (mean_area, std_area) for a species+quadrant, or None."""
+        areas = self._areas.get(species, {}).get(quadrant, [])
+        if len(areas) < 2:
+            return None
+        return float(np.mean(areas)), float(np.std(areas))
+
+    def score_mask(
+        self,
+        species: str,
+        quadrant: str,
+        crop_bgr: np.ndarray,
+        mask: np.ndarray,
+        area_penalty_weight: float = 0.15,
+    ) -> float:
+        """Score a mask against the species template.
+
+        Returns a combined score in roughly [-1, 1] range:
+        - Color histogram correlation (primary signal)
+        - Area deviation penalty (catches background leakage and
+          fragmented masks that are too large or too small vs template)
+        """
+        template = self.get_template(species, quadrant)
+        if template is None:
+            template = self.get_fallback_template(species, quadrant)
+        if template is None:
+            return 0.0  # no template available, neutral score
+        crop_rgb = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2RGB)
+        hsv = cv2.cvtColor(crop_rgb, cv2.COLOR_RGB2HSV)
+        mask_u8 = mask.astype(np.uint8)
+        hist = cv2.calcHist(
+            [hsv], [0, 1], mask_u8,
+            list(self.hist_bins), [0, 180, 0, 256],
+        )
+        cv2.normalize(hist, hist)
+        color_score = float(cv2.compareHist(
+            template, hist.flatten().astype(np.float32),
+            cv2.HISTCMP_CORREL,
+        ))
+
+        # Area penalty: penalize masks whose area deviates significantly
+        # from the species template mean.  Uses z-score clamped to [0, 1].
+        area_stats = self.get_area_stats(species, quadrant)
+        if area_stats is not None:
+            mean_area, std_area = area_stats
+            mask_area = float(mask_u8.sum())
+            if std_area > 0:
+                z = abs(mask_area - mean_area) / std_area
+            else:
+                z = abs(mask_area - mean_area) / max(mean_area, 1.0)
+            # Penalty ramps from 0 (z<=1) to 1 (z>=4)
+            area_penalty = np.clip((z - 1.0) / 3.0, 0.0, 1.0)
+            return color_score - area_penalty_weight * area_penalty
+
+        return color_score
+
+    @property
+    def species_counts(self) -> Dict[str, int]:
+        """Number of registered specimens per species."""
+        return {
+            sp: max(len(ql) for ql in qh.values()) if qh else 0
+            for sp, qh in self._hists.items()
+        }
 
 
 # ── Helpers for crop standardization ──────────────────────────────────
@@ -189,16 +377,51 @@ class WingSegmenter:
 
         self.sam: Optional[torch.nn.Module] = None
         self.predictor: Optional[SamPredictor] = None
+        self._is_sam2: bool = False
+
+        # Tunable pipeline parameters (overridable for template feedback)
+        self._params = {
+            "clip_expand": 2.0,        # _clip_to_candidate_box expand factor
+            "clip_expand_high_iou": 1.5,  # tighter clip for high-IoU path
+            "iou_high": 0.5,           # IoU threshold for loose fusion
+            "iou_low": 0.3,            # IoU threshold for SAM-primary path
+            "edge_dilate_k": 11,       # Edge band dilation kernel size
+            "edge_erode_k": 5,         # Edge band erosion kernel size
+            "solidity_thresh": 0.4,    # SAM mask fragmentation threshold
+        }
 
     def _ensure_model_loaded(self):
-        if self.sam is None:
+        if self.predictor is not None:
+            return
+        if self.model_type in _SAM2_CONFIGS:
+            if not SAM2_AVAILABLE:
+                raise ImportError(
+                    "sam-2 package not installed. pip install sam-2"
+                )
+            config = _SAM2_CONFIGS[self.model_type]
+            self.sam = build_sam2(config, self.checkpoint)
+            self.sam.to(device=self.device)
+            self.predictor = SAM2ImagePredictor(self.sam)
+            self._is_sam2 = True
+        else:
             self.sam = sam_model_registry[self.model_type](checkpoint=self.checkpoint)
             self.sam.to(device=self.device)
             self.predictor = SamPredictor(self.sam)
+            self._is_sam2 = False
 
     @staticmethod
-    def _detect_imaging_condition(path: str) -> str:
-        """Return 'whitestandard', 'cs_prefix', or 'standard' from filename."""
+    def _detect_imaging_condition(path: str, img_bgr: np.ndarray = None) -> str:
+        """Detect condition from image content, falling back to filename."""
+        if img_bgr is not None:
+            bg_type = WingSegmenter._classify_background(img_bgr)
+            if bg_type == "white":
+                return "whitestandard"
+            # For green/gray, check filename for cs_prefix hint
+            basename = os.path.basename(path)
+            if "_CS" in basename or "_cs" in basename:
+                return "cs_prefix"
+            return "standard"
+        # Fallback to filename-only (legacy)
         basename = os.path.basename(path)
         if "_whitestandard" in basename.lower():
             return "whitestandard"
@@ -231,21 +454,6 @@ class WingSegmenter:
         if mean_v > 200 and mean_s < 30:
             return "white"
         return "gray"
-
-    @staticmethod
-    def _is_green_background(img_bgr: np.ndarray) -> bool:
-        h, w = img_bgr.shape[:2]
-        margin = int(min(h, w) * 0.05)
-        hsv = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2HSV)
-        border_mask = np.zeros((h, w), dtype=bool)
-        border_mask[:margin, :] = True
-        border_mask[-margin:, :] = True
-        border_mask[:, :margin] = True
-        border_mask[:, -margin:] = True
-        border_hsv = hsv[border_mask]
-        mean_h = float(border_hsv[:, 0].mean())
-        mean_s = float(border_hsv[:, 1].mean())
-        return mean_s > 50 and 25 < mean_h < 90
 
     # ── Stage 1: Background detection ────────────────────────────────────
 
@@ -481,7 +689,14 @@ class WingSegmenter:
         hue_hist_norm = hue_hist / (hue_hist.sum() + 1e-6)
         n_significant_bins = int((hue_hist_norm > 0.03).sum())
         sat_std = float(np.std(sat_vals))
-        if n_significant_bins >= 12 and sat_std > 45:
+        if n_significant_bins >= 10 and sat_std > 40:
+            return True
+        # Hue entropy check — catches partial color checkers where
+        # fewer bins are occupied but the entropy is still high
+        hue_entropy = -float(np.sum(
+            hue_hist_norm * np.log2(hue_hist_norm + 1e-10)
+        ))
+        if hue_entropy > 3.5 and n_significant_bins >= 8:
             return True
 
         # Ruler / scale bar: high aspect + regular repeating pattern
@@ -611,6 +826,32 @@ class WingSegmenter:
 
     # ── Stage 4: SAM point-prompted segmentation ─────────────────────────
 
+    @staticmethod
+    def _farthest_point_sample(
+        xs: np.ndarray, ys: np.ndarray, n: int,
+    ) -> np.ndarray:
+        """Greedily pick *n* indices maximising min pairwise distance.
+
+        Starts from the point nearest to the centroid so that the center
+        of the connected component is always represented.
+        """
+        cx_mean = xs.mean()
+        cy_mean = ys.mean()
+        dists_to_center = (xs - cx_mean) ** 2 + (ys - cy_mean) ** 2
+        first = int(np.argmin(dists_to_center))
+
+        selected = [first]
+        # min-distance from each point to any selected point
+        min_dists = (xs - xs[first]) ** 2 + (ys - ys[first]) ** 2
+
+        for _ in range(n - 1):
+            farthest = int(np.argmax(min_dists))
+            selected.append(farthest)
+            new_dists = (xs - xs[farthest]) ** 2 + (ys - ys[farthest]) ** 2
+            min_dists = np.minimum(min_dists, new_dists)
+
+        return np.array(selected)
+
     def _sam_segment_at_point(
         self,
         cx: float,
@@ -618,9 +859,22 @@ class WingSegmenter:
         fg_mask: np.ndarray = None,
         target_area: Optional[int] = None,
         candidate_box: Optional[Tuple[int, int, int, int]] = None,
+        candidate_mask: Optional[np.ndarray] = None,
     ) -> Optional[np.ndarray]:
-        point_coords = np.array([[cx, cy]])
-        point_labels = np.array([1])
+        # Multi-point prompting: sample spatially diverse foreground points
+        # from the connected component mask when available.
+        if candidate_mask is not None:
+            ys_cc, xs_cc = np.where(candidate_mask)
+            if len(ys_cc) >= 5:
+                indices = self._farthest_point_sample(xs_cc, ys_cc, n=5)
+            else:
+                indices = np.arange(len(ys_cc))
+            fg_points = np.stack([xs_cc[indices], ys_cc[indices]], axis=1).astype(float)
+            point_coords = fg_points
+            point_labels = np.ones(len(indices))
+        else:
+            point_coords = np.array([[cx, cy]])
+            point_labels = np.array([1])
 
         if fg_mask is not None:
             h, w = fg_mask.shape[:2]
@@ -641,6 +895,18 @@ class WingSegmenter:
             point_labels=point_labels,
             multimask_output=True,
         )
+        # SAM2 returns torch tensors and may add a batch dim (1, N, H, W);
+        # normalize to numpy (N, H, W) for all downstream code.
+        if hasattr(masks, 'cpu'):
+            masks = masks.cpu().numpy()
+        if hasattr(scores, 'cpu'):
+            scores = scores.cpu().numpy()
+        if masks.ndim == 4 and masks.shape[0] == 1:
+            masks = masks[0]
+        if scores.ndim == 2 and scores.shape[0] == 1:
+            scores = scores[0]
+        # Ensure boolean numpy — SAM2 may return float/int masks
+        masks = masks.astype(bool)
 
         if len(masks) == 0:
             return None
@@ -656,7 +922,7 @@ class WingSegmenter:
             target_area is not None
             and candidate_box is not None
             and best_mask is not None
-            and best_mask.sum() < target_area * 0.45
+            and best_mask.sum() < target_area * 0.55
         ):
             bx1, by1, bx2, by2 = candidate_box
             pad = 15
@@ -672,6 +938,15 @@ class WingSegmenter:
                 box=box,
                 multimask_output=True,
             )
+            if hasattr(masks_b, 'cpu'):
+                masks_b = masks_b.cpu().numpy()
+            if hasattr(scores_b, 'cpu'):
+                scores_b = scores_b.cpu().numpy()
+            if masks_b.ndim == 4 and masks_b.shape[0] == 1:
+                masks_b = masks_b[0]
+            if scores_b.ndim == 2 and scores_b.shape[0] == 1:
+                scores_b = scores_b[0]
+            masks_b = masks_b.astype(bool)
             if len(masks_b) > 0:
                 box_mask = self._pick_sam_mask(
                     masks_b, scores_b, target_area, cx, cy, fg_mask,
@@ -918,17 +1193,22 @@ class WingSegmenter:
         sam_u8 = sam_mask.astype(np.uint8)
         cand_u8 = candidate_mask.astype(np.uint8)
 
-        merged = np.maximum(cand_u8, sam_u8)
-        # Larger closing bridges gaps left by white/dark edge pixels
+        # Only include SAM pixels that are within a small margin of the
+        # local threshold mask — prevents the union from growing far
+        # beyond the local boundary into background regions.
+        cand_margin = cv2.dilate(
+            cand_u8,
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)),
+            iterations=1,
+        )
+        sam_near_cand = cv2.bitwise_and(sam_u8, cand_margin)
+        merged = np.maximum(cand_u8, sam_near_cand)
+
+        # Closing bridges small gaps left by white/dark edge pixels
         merged = cv2.morphologyEx(
             merged,
             cv2.MORPH_CLOSE,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)),
-            iterations=1,
-        )
-        merged = cv2.dilate(
-            merged,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)),
             iterations=1,
         )
         merged = self._largest_overlap_component(merged, sam_mask.astype(bool))
@@ -939,7 +1219,7 @@ class WingSegmenter:
         # pixels at white or dark wing edges that thresholding missed.
         margin_mask = cv2.dilate(
             merged,
-            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)),
+            cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)),
             iterations=1,
         )
         sam_edge_bool = (
@@ -1020,13 +1300,26 @@ class WingSegmenter:
         (triggers when local threshold returns None or has poor SAM overlap).
 
         If *candidate_box* is provided the final mask is spatially clipped to
-        1.5× the candidate bounding-box dimensions (centered on the candidate)
+        2.0× the candidate bounding-box dimensions (centered on the candidate)
         to prevent cross-quadrant leakage.
         """
         ys, xs = np.where(sam_mask)
         if len(ys) == 0:
             return None
         sam_area = len(ys)
+
+        # ── Solidity check: detect fragmented / noisy SAM masks ──
+        # Solidity = mask_area / convex_hull_area.  A clean wing mask has
+        # solidity > 0.5; a checkerboard / noisy mask is much lower.
+        sam_solidity = self._mask_solidity(sam_mask)
+        sam_is_fragmented = sam_solidity < self._params["solidity_thresh"]
+        if sam_is_fragmented:
+            logger.debug(
+                "SAM mask fragmented (solidity=%.3f) — bypassing SAM-primary "
+                "paths, will prefer local threshold",
+                sam_solidity,
+            )
+
         h, w = img_bgr.shape[:2]
         pad = max(10, int(min(h, w) * 0.02))
         bbox = (
@@ -1040,8 +1333,10 @@ class WingSegmenter:
             # Check overlap: if local mask diverges too far from SAM, fall back
             overlap = (mask & sam_mask).sum()
             iou = overlap / (mask.sum() + sam_area - overlap + 1e-6)
-            if iou > 0.3:
-                # Moderate agreement — perform loose fusion to recover wing
+            iou_high = self._params["iou_high"]
+            iou_low = self._params["iou_low"]
+            if iou > iou_high and not sam_is_fragmented:
+                # Good agreement — perform loose fusion to recover wing
                 # edges that local thresholding can cut on reflective regions.
                 x1, y1, x2, y2 = bbox
                 local_crop = mask[y1:y2, x1:x2].astype(np.uint8)
@@ -1049,12 +1344,47 @@ class WingSegmenter:
                 refined_crop = self._refine_wing_mask_loose(local_crop, sam_crop)
                 full_mask = np.zeros(img_bgr.shape[:2], dtype=bool)
                 full_mask[y1:y2, x1:x2] = refined_crop.astype(bool)
-                # Spatial gating
+                # Tighter spatial gating for high-IoU path — SAM and Otsu
+                # agree well so the clip box doesn't need to be as generous.
                 if candidate_box is not None:
                     full_mask = self._clip_to_candidate_box(
                         full_mask, candidate_box,
+                        expand=self._params.get("clip_expand_high_iou", 1.5),
                     )
                 return full_mask
+            elif iou > iou_low and not sam_is_fragmented:
+                # Moderate agreement — SAM-primary path: start from SAM
+                # mask, subtract only high-confidence background at edges
+                sam_filled = self._sam_mask_fallback(sam_mask)
+                if sam_filled is not None:
+                    dk = self._params["edge_dilate_k"]
+                    ek = self._params["edge_erode_k"]
+                    edge_band = cv2.dilate(
+                        sam_filled.astype(np.uint8),
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dk, dk)),
+                    ) - cv2.erode(
+                        sam_filled.astype(np.uint8),
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ek, ek)),
+                    )
+                    local_bg = ~mask  # local threshold says background
+                    confident_bg = edge_band.astype(bool) & local_bg
+                    result = sam_filled.astype(bool) & ~confident_bg
+                    result = self._fill_holes(result.astype(np.uint8)).astype(bool)
+                    if candidate_box is not None:
+                        result = self._clip_to_candidate_box(
+                            result, candidate_box,
+                            expand=self._params["clip_expand"],
+                        )
+                    return result
+            elif sam_is_fragmented and mask.sum() > 100:
+                # SAM mask is noisy/fragmented — trust the local threshold
+                # mask directly (it produced a clean shape in these cases).
+                if candidate_box is not None:
+                    mask = self._clip_to_candidate_box(
+                        mask, candidate_box,
+                        expand=self._params["clip_expand"],
+                    )
+                return mask
             elif mask.sum() > sam_area * 0.8:
                 # Low IoU but local mask is substantial — SAM may have
                 # under-segmented. Use local mask refined with SAM as a
@@ -1077,6 +1407,7 @@ class WingSegmenter:
                 if candidate_box is not None:
                     full_mask = self._clip_to_candidate_box(
                         full_mask, candidate_box,
+                        expand=self._params["clip_expand"],
                     )
                 if full_mask.sum() > sam_area * 0.5:
                     return full_mask
@@ -1085,14 +1416,35 @@ class WingSegmenter:
 
         # Spatial gating: clip mask to padded candidate bounding box
         if result is not None and candidate_box is not None:
-            result = self._clip_to_candidate_box(result, candidate_box)
+            result = self._clip_to_candidate_box(
+                result, candidate_box,
+                expand=self._params["clip_expand"],
+            )
         return result
+
+    @staticmethod
+    def _mask_solidity(mask: np.ndarray) -> float:
+        """Compute solidity of a binary mask (area / convex hull area).
+
+        Returns 0.0 if the mask is empty or has no valid contour.
+        A clean wing mask typically has solidity > 0.6; a fragmented /
+        checkerboard mask is much lower.
+        """
+        pts = np.column_stack(np.where(mask))
+        if len(pts) < 3:
+            return 0.0
+        # cv2 convexHull expects (N,1,2) in (x,y) order
+        hull = cv2.convexHull(pts[:, ::-1].reshape(-1, 1, 2).astype(np.int32))
+        hull_area = cv2.contourArea(hull)
+        if hull_area < 1:
+            return 0.0
+        return float(mask.sum()) / hull_area
 
     @staticmethod
     def _clip_to_candidate_box(
         mask: np.ndarray,
         candidate_box: Tuple[int, int, int, int],
-        expand: float = 1.5,
+        expand: float = 2.0,
     ) -> np.ndarray:
         """Zero out mask pixels outside an expanded candidate bounding box.
 
@@ -1273,18 +1625,71 @@ class WingSegmenter:
             )
             if sam_mask is not None:
                 mask = self._mask_from_sam(sam_mask, img_bgr)
-                if mask is None:
+                if mask is not None:
+                    if ref_mask is not None:
+                        mask = self._apply_loose_reference_gate(
+                            mask, ref_mask, pred_cx, pred_cy, (h, w)
+                        )
+                    mask_area = mask.sum()
+                    if self.min_wing_area_frac * total < mask_area < self.max_wing_area_frac * total:
+                        assigned_masks[qname] = mask
+                        ys, xs = np.where(mask)
+                        assigned_centroids[qname] = (float(xs.mean()), float(ys.mean()))
+
+            # Grid re-prompting: if mirror-based recovery failed, try a
+            # 3×3 grid of SAM point prompts around the predicted centroid.
+            if assigned_masks[qname] is not None:
+                continue
+
+            # Identify mirror wing for color scoring
+            good_q = mirror_q
+            good_mask = assigned_masks.get(mirror_q)
+            if good_mask is None:
+                good_q = vert_q
+                good_mask = assigned_masks.get(vert_q)
+
+            offsets = [(-0.05, -0.05), (0, -0.05), (0.05, -0.05),
+                       (-0.05, 0),     (0, 0),     (0.05, 0),
+                       (-0.05, 0.05),  (0, 0.05),  (0.05, 0.05)]
+            best_grid_mask = None
+            best_grid_corr = -1.0
+            for dx_frac, dy_frac in offsets:
+                gx = pred_cx + dx_frac * w
+                gy = pred_cy + dy_frac * h
+                gx = max(10, min(w - 10, gx))
+                gy = max(10, min(h - 10, gy))
+                sam_grid = self._sam_segment_at_point(
+                    gx, gy, fg_mask, target_area=target_area,
+                )
+                if sam_grid is None:
                     continue
-
-                if ref_mask is not None:
-                    mask = self._apply_loose_reference_gate(
-                        mask, ref_mask, pred_cx, pred_cy, (h, w)
+                grid_mask = self._mask_from_sam(sam_grid, img_bgr)
+                if grid_mask is None:
+                    continue
+                grid_area = grid_mask.sum()
+                if not (self.min_wing_area_frac * total < grid_area < self.max_wing_area_frac * total):
+                    continue
+                if good_mask is not None:
+                    grid_hist = self._compute_color_hist(image_rgb, grid_mask)
+                    good_hist = self._compute_color_hist(image_rgb, good_mask)
+                    grid_corr = cv2.compareHist(
+                        grid_hist.astype(np.float32),
+                        good_hist.astype(np.float32),
+                        cv2.HISTCMP_CORREL,
                     )
+                    if grid_corr > best_grid_corr:
+                        best_grid_corr = grid_corr
+                        best_grid_mask = grid_mask
+                else:
+                    # No reference wing — accept largest valid mask
+                    if best_grid_mask is None or grid_area > best_grid_mask.sum():
+                        best_grid_mask = grid_mask
 
-                mask_area = mask.sum()
-                if self.min_wing_area_frac * total < mask_area < self.max_wing_area_frac * total:
-                    assigned_masks[qname] = mask
-                    ys, xs = np.where(mask)
+            if best_grid_mask is not None:
+                accept = (good_mask is None) or (best_grid_corr > self.symmetry_color_thresh)
+                if accept:
+                    assigned_masks[qname] = best_grid_mask
+                    ys, xs = np.where(best_grid_mask)
                     assigned_centroids[qname] = (float(xs.mean()), float(ys.mean()))
 
         return assigned_masks, assigned_centroids
@@ -1539,6 +1944,43 @@ class WingSegmenter:
                 cv2.HISTCMP_CORREL,
             ))
             if corr < max(self.symmetry_color_thresh, 0.05):
+                return False
+
+        # --- 5. Wing-likeness check ---
+        # Reject masks that look like non-wing artifacts (color checker,
+        # ruler) based on hue entropy and shape.  Wings concentrate color
+        # in a few hue bins; color checkers spread across many.
+        hsv = cv2.cvtColor(image_rgb, cv2.COLOR_RGB2HSV)
+        for q in QUADRANT_NAMES:
+            m = assigned_masks[q]
+            hue_vals = hsv[:, :, 0][m]
+            if len(hue_vals) == 0:
+                return False
+            # Hue entropy — wings: low (2-5 dominant bins), checker: high
+            hue_hist = np.histogram(hue_vals, bins=18, range=(0, 180))[0]
+            hue_prob = hue_hist / (hue_hist.sum() + 1e-6)
+            hue_entropy = -float(np.sum(
+                hue_prob * np.log2(hue_prob + 1e-10)
+            ))
+            n_sig_bins = int((hue_prob > 0.03).sum())
+            if hue_entropy > 3.5 and n_sig_bins >= 10:
+                logger.debug(
+                    "Mask %s rejected: high hue entropy %.2f (%d bins) — "
+                    "likely color checker",
+                    q, hue_entropy, n_sig_bins,
+                )
+                return False
+
+            # Extreme aspect ratio — rulers/scale bars
+            ys, xs = np.where(m)
+            mask_w = int(xs.max()) - int(xs.min()) + 1
+            mask_h = int(ys.max()) - int(ys.min()) + 1
+            mask_aspect = max(mask_w, mask_h) / (min(mask_w, mask_h) + 1e-6)
+            if mask_aspect > 4.0:
+                logger.debug(
+                    "Mask %s rejected: extreme aspect %.1f — likely ruler",
+                    q, mask_aspect,
+                )
                 return False
 
         return True
@@ -1800,6 +2242,177 @@ class WingSegmenter:
 
         return results, global_scale
 
+    # ── Diagnostic helper ─────────────────────────────────────────────────
+
+    def _debug_segment_quadrant(
+        self,
+        path: str,
+        quadrant: str = "upper_right",
+    ) -> dict:
+        """Run the per-quadrant pipeline and return intermediate masks.
+
+        Returns a dict with keys:
+            img_work, fg_mask, candidate_mask, candidate_box,
+            sam_mask_raw, local_thresh_mask, iou, code_path,
+            edge_band, confident_bg, sam_filled, final_mask
+        Any key may be None if that stage was not reached.
+        """
+        import torch
+
+        img = cv2.imread(path)
+        if img is None:
+            return {"error": "cv2.imread returned None"}
+
+        orig_h, orig_w = img.shape[:2]
+        long_side = max(orig_h, orig_w)
+        if long_side > 1024:
+            scale = 1024 / long_side
+            work_w, work_h = int(orig_w * scale), int(orig_h * scale)
+            img_work = cv2.resize(img, (work_w, work_h), interpolation=cv2.INTER_AREA)
+        else:
+            img_work = img
+            work_h, work_w = orig_h, orig_w
+
+        rgb_work = cv2.cvtColor(img_work, cv2.COLOR_BGR2RGB)
+        condition = self._detect_imaging_condition(path, img_bgr=img)
+        profile = _CONDITION_PROFILES[condition]
+        effective_bg_mode = profile["bg_mode"]
+
+        # Stage 1
+        fg_mask = self._detect_foreground(img_work, mode=effective_bg_mode)
+
+        # Stage 2
+        candidates = self._find_wing_candidates(fg_mask, (work_h, work_w))
+        candidates = [c for c in candidates if not self._is_artifact(c, rgb_work)]
+
+        # Stage 3
+        cx_mid, cy_mid = self._detect_quadrant_center(
+            fg_mask, (work_h, work_w), candidates,
+        )
+
+        # Stage 4
+        quadrants = self._assign_candidates_to_quadrants(candidates, cx_mid, cy_mid)
+        best = self._pick_best_candidate(
+            quadrants[quadrant], image_rgb=rgb_work, quadrant=quadrant,
+        )
+
+        info = {
+            "img_work": img_work,
+            "rgb_work": rgb_work,
+            "fg_mask": fg_mask,
+            "candidate_mask": None,
+            "candidate_box": None,
+            "sam_mask_raw": None,
+            "local_thresh_mask": None,
+            "iou": None,
+            "code_path": None,
+            "edge_band": None,
+            "confident_bg": None,
+            "sam_filled": None,
+            "final_mask": None,
+            "clip_box_gate": None,
+        }
+
+        if best is None:
+            info["error"] = f"No candidate found for {quadrant}"
+            return info
+
+        cand_cx, cand_cy = best["centroid"]
+        cand_mask = best["mask"]
+        cand_ys, cand_xs = np.where(cand_mask)
+        cand_box = (int(cand_xs.min()), int(cand_ys.min()),
+                    int(cand_xs.max()), int(cand_ys.max()))
+        info["candidate_mask"] = cand_mask
+        info["candidate_box"] = cand_box
+
+        # Stage 5: SAM
+        self._ensure_model_loaded()
+        with torch.no_grad():
+            self.predictor.set_image(rgb_work)
+
+        sam_mask = self._sam_segment_at_point(
+            cand_cx, cand_cy, fg_mask, target_area=best["area"],
+            candidate_box=cand_box, candidate_mask=cand_mask,
+        )
+        info["sam_mask_raw"] = sam_mask
+
+        if sam_mask is None:
+            info["error"] = "SAM returned None"
+            return info
+
+        # Replicate _mask_from_sam internals for diagnostics
+        ys, xs = np.where(sam_mask)
+        sam_area = len(ys)
+        sam_solidity = self._mask_solidity(sam_mask)
+        sam_is_fragmented = sam_solidity < 0.4
+        info["sam_solidity"] = sam_solidity
+        info["sam_is_fragmented"] = sam_is_fragmented
+
+        h, w = img_work.shape[:2]
+        pad = max(10, int(min(h, w) * 0.02))
+        bbox = (
+            max(0, int(xs.min()) - pad),
+            max(0, int(ys.min()) - pad),
+            min(w, int(xs.max()) + 1 + pad),
+            min(h, int(ys.max()) + 1 + pad),
+        )
+
+        local_mask = self._local_threshold_mask(img_work, bbox, sam_mask)
+        info["local_thresh_mask"] = local_mask
+
+        if local_mask is not None:
+            overlap = (local_mask & sam_mask).sum()
+            iou = overlap / (local_mask.sum() + sam_area - overlap + 1e-6)
+            info["iou"] = float(iou)
+
+            frag_tag = " [FRAGMENTED→local thresh]" if sam_is_fragmented else ""
+            if iou > 0.5 and not sam_is_fragmented:
+                info["code_path"] = "iou>0.5: loose fusion"
+            elif iou > 0.3 and not sam_is_fragmented:
+                info["code_path"] = "iou 0.3-0.5: SAM-primary edge subtract"
+                sam_filled = self._sam_mask_fallback(sam_mask)
+                info["sam_filled"] = sam_filled
+                if sam_filled is not None:
+                    edge_band = cv2.dilate(
+                        sam_filled.astype(np.uint8),
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)),
+                    ) - cv2.erode(
+                        sam_filled.astype(np.uint8),
+                        cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)),
+                    )
+                    info["edge_band"] = edge_band
+                    local_bg = ~local_mask
+                    confident_bg = edge_band.astype(bool) & local_bg
+                    info["confident_bg"] = confident_bg
+            elif sam_is_fragmented:
+                info["code_path"] = f"solidity={sam_solidity:.3f}: fragmented SAM → local threshold"
+            else:
+                info["code_path"] = f"iou<0.3: fallback (local_area/sam={local_mask.sum()/sam_area:.2f})"
+        else:
+            info["code_path"] = "local_thresh=None: SAM fallback"
+
+        # Run _mask_from_sam for the actual final mask
+        info["final_mask"] = self._mask_from_sam(sam_mask, img_work, candidate_box=cand_box)
+
+        # Clip box gate for visualization
+        if cand_box is not None:
+            gate = np.zeros((h, w), dtype=bool)
+            bx1, by1, bx2, by2 = cand_box
+            box_w = bx2 - bx1
+            box_h = by2 - by1
+            ccx = (bx1 + bx2) / 2.0
+            ccy = (by1 + by2) / 2.0
+            half_w = box_w * 2.0 / 2.0
+            half_h = box_h * 2.0 / 2.0
+            gx1 = max(0, int(ccx - half_w))
+            gy1 = max(0, int(ccy - half_h))
+            gx2 = min(w, int(ccx + half_w))
+            gy2 = min(h, int(ccy + half_h))
+            gate[gy1:gy2, gx1:gx2] = True
+            info["clip_box_gate"] = gate
+
+        return info
+
     # ── Main pipeline ────────────────────────────────────────────────────
 
     def segment_image(
@@ -1821,7 +2434,7 @@ class WingSegmenter:
                 )
 
             # Determine imaging condition and load profile
-            condition = self._detect_imaging_condition(path)
+            condition = self._detect_imaging_condition(path, img_bgr=img)
             profile = _CONDITION_PROFILES[condition]
             effective_bg_mode = bg_mode if bg_mode is not None else profile["bg_mode"]
             cond_min_area = profile["min_wing_area_frac"]
@@ -1924,6 +2537,7 @@ class WingSegmenter:
                 sam_mask = self._sam_segment_at_point(
                     cand_cx, cand_cy, fg_mask, target_area=cv_area,
                     candidate_box=cand_box,
+                    candidate_mask=cand_mask,
                 )
                 if sam_mask is None:
                     continue
@@ -1966,11 +2580,27 @@ class WingSegmenter:
                     assigned_masks = {q: None for q in QUADRANT_NAMES}
                     assigned_centroids = {q: None for q in QUADRANT_NAMES}
 
-            # Stage 8b: Require all 4 wings — skip image if any quadrant missing
+            # Stage 8b: Accept 3/4 wings if the found wings are high quality
             n_found = sum(1 for m in assigned_masks.values() if m is not None)
-            if n_found < 4:
+            if n_found < 3:
                 assigned_masks = {q: None for q in QUADRANT_NAMES}
                 assigned_centroids = {q: None for q in QUADRANT_NAMES}
+            elif n_found == 3:
+                # Check that present L-R pairs pass color correlation
+                accept_3 = True
+                for ql, qr in [("upper_left", "upper_right"),
+                                ("lower_left", "lower_right")]:
+                    if assigned_masks[ql] is not None and assigned_masks[qr] is not None:
+                        corr = self._pair_color_corr(
+                            rgb_work, assigned_masks[ql], assigned_masks[qr],
+                        )
+                        if corr < self.symmetry_color_thresh:
+                            accept_3 = False
+                            break
+                if not accept_3:
+                    assigned_masks = {q: None for q in QUADRANT_NAMES}
+                    assigned_centroids = {q: None for q in QUADRANT_NAMES}
+            # n_found == 4 already validated by Stage 8a
 
             # Stage 9: Upscale masks and extract crops
             bg_detected = self._classify_background(img_work)
@@ -2020,6 +2650,7 @@ class WingSegmenter:
                 wings=wings,
                 n_wings_found=n_found,
                 elapsed_ms=(time.perf_counter() - t0) * 1000,
+                confidence=n_found / 4.0,
             )
 
         except Exception as e:
@@ -2036,6 +2667,7 @@ class WingSegmenter:
             n_wings_found=0,
             elapsed_ms=(time.perf_counter() - t0) * 1000,
             error=error,
+            confidence=0.0,
         )
 
     # ── Batch processing ─────────────────────────────────────────────────
@@ -2098,3 +2730,204 @@ class WingSegmenter:
             if skip_if_exists and os.path.exists(out_path):
                 continue
             cv2.imwrite(out_path, wing.crop)
+
+    # ── Template-feedback two-pass segmentation ─────────────────────────
+
+    # Parameter grid for retry pass. Each dict overrides self._params.
+    _PARAM_GRID = [
+        {},  # default params (already tried in pass 1)
+        {"clip_expand": 1.5, "clip_expand_high_iou": 1.3, "edge_dilate_k": 7, "edge_erode_k": 3},
+        {"clip_expand": 1.8, "clip_expand_high_iou": 1.5, "iou_high": 0.4, "iou_low": 0.25},
+        {"clip_expand": 2.0, "iou_high": 0.6, "edge_dilate_k": 9, "edge_erode_k": 3},
+        {"clip_expand": 1.5, "iou_high": 0.3, "iou_low": 0.15},  # trust SAM most
+        {"solidity_thresh": 0.5, "clip_expand_high_iou": 1.3},  # stricter SAM quality gate
+        {"solidity_thresh": 0.3, "clip_expand": 2.0},  # more permissive SAM gate
+    ]
+
+    def segment_with_template_feedback(
+        self,
+        results: List[SegmentationResult],
+        template_lib: Optional[SpeciesTemplateLibrary] = None,
+        min_template_corr: float = 0.3,
+        retry_below_wings: int = 4,
+        verbose: bool = True,
+    ) -> Tuple[List[SegmentationResult], SpeciesTemplateLibrary]:
+        """Two-pass segmentation with species-template feedback.
+
+        Pass 1 results are provided as *results* (already computed).
+        This method builds templates from the successes, then retries
+        failures and outliers with alternative parameter sets, scoring
+        each candidate against the species template.
+
+        Parameters
+        ----------
+        results : list of SegmentationResult
+            First-pass results (from segment_image or segment_batch).
+        template_lib : SpeciesTemplateLibrary, optional
+            Pre-populated library. If None a new one is built from *results*.
+        min_template_corr : float
+            Minimum color correlation with template to accept a retry result.
+        retry_below_wings : int
+            Retry images with fewer than this many wings (default 4 = retry
+            everything that isn't a complete success).
+        verbose : bool
+            Print progress.
+
+        Returns
+        -------
+        (improved_results, template_lib)
+            Updated result list and the template library for inspection.
+        """
+        if template_lib is None:
+            template_lib = SpeciesTemplateLibrary()
+        template_lib.register_batch(results)
+
+        if verbose:
+            n_success = sum(1 for r in results if r.n_wings_found >= 3)
+            print(f"Pass 1: {n_success}/{len(results)} successes (>= 3 wings)")
+            print(f"Templates: {len(template_lib.species_counts)} species")
+
+        # Identify candidates for retry
+        retry_indices = []
+        for i, r in enumerate(results):
+            if r.error is not None and "imread" in str(r.error):
+                continue  # unreadable image, skip
+            if r.n_wings_found < retry_below_wings:
+                retry_indices.append(i)
+
+        # Also flag outliers: successes whose color deviates from template
+        for i, r in enumerate(results):
+            if i in retry_indices or r.n_wings_found < 3:
+                continue
+            species = SpeciesTemplateLibrary.species_from_path(r.path)
+            for qname in QUADRANT_NAMES:
+                wing = r.wings.get(qname)
+                if wing is None:
+                    continue
+                score = template_lib.score_mask(
+                    species, qname, wing.crop, wing.mask,
+                )
+                if score < min_template_corr:
+                    retry_indices.append(i)
+                    break
+
+        retry_indices = sorted(set(retry_indices))
+        if verbose:
+            print(f"Pass 2: retrying {len(retry_indices)} images")
+
+        # Set up progress bar
+        try:
+            from tqdm import tqdm as _tqdm
+            _use_tqdm = True
+        except ImportError:
+            _use_tqdm = False
+
+        # Save default params
+        default_params = dict(self._params)
+        improved = list(results)
+        n_improved = 0
+
+        iterator = enumerate(retry_indices)
+        pbar = None
+        if _use_tqdm and verbose and len(retry_indices) > 0:
+            pbar = _tqdm(
+                total=len(retry_indices),
+                desc="Template retry",
+                bar_format=(
+                    "{l_bar}{bar}| {n_fmt}/{total_fmt} "
+                    "[{elapsed}<{remaining}, {rate_fmt}, "
+                    "improved={postfix[0]}]"
+                ),
+                postfix=[0],
+            )
+
+        for count, idx in iterator:
+            old_result = results[idx]
+            path = old_result.path
+            species = SpeciesTemplateLibrary.species_from_path(path)
+
+            if pbar is None and verbose and (count + 1) % 10 == 0:
+                print(f"  [{count + 1}/{len(retry_indices)}] retrying ...",
+                      flush=True)
+
+            best_result = old_result
+            best_score = self._score_result_vs_template(
+                old_result, species, template_lib,
+            )
+
+            # Try each parameter set (skip index 0 = default, already tried)
+            for param_override in self._PARAM_GRID[1:]:
+                self._params = {**default_params, **param_override}
+                try:
+                    candidate = self.segment_image(path)
+                except Exception:
+                    continue
+
+                if candidate.n_wings_found < old_result.n_wings_found:
+                    continue  # don't regress on wing count
+
+                cand_score = self._score_result_vs_template(
+                    candidate, species, template_lib,
+                )
+
+                # When upgrading wing count, require a minimum template
+                # correlation so artifact-filled results (color checkers,
+                # rulers mis-detected as wings) don't get accepted.
+                if candidate.n_wings_found > best_result.n_wings_found:
+                    if cand_score >= min_template_corr:
+                        best_result = candidate
+                        best_score = cand_score
+                elif (candidate.n_wings_found == best_result.n_wings_found
+                      and cand_score > best_score + 0.02):
+                    best_result = candidate
+                    best_score = cand_score
+
+            # Restore defaults
+            self._params = dict(default_params)
+
+            if best_result is not old_result:
+                improved[idx] = best_result
+                n_improved += 1
+                # Update templates with the improved result
+                template_lib.register(best_result)
+
+            if pbar is not None:
+                pbar.postfix[0] = n_improved
+                pbar.update(1)
+
+        if pbar is not None:
+            pbar.close()
+
+        if verbose:
+            n_success_after = sum(1 for r in improved if r.n_wings_found >= 3)
+            print(f"Pass 2 done: {n_improved} images improved")
+            print(f"Final: {n_success_after}/{len(improved)} successes (>= 3 wings)")
+
+        return improved, template_lib
+
+    @staticmethod
+    def _score_result_vs_template(
+        result: SegmentationResult,
+        species: str,
+        template_lib: SpeciesTemplateLibrary,
+        min_per_wing: float = 0.05,
+    ) -> float:
+        """Score result against species template.
+
+        Returns the mean template correlation across found wings, but
+        if ANY individual wing scores below *min_per_wing*, returns -1.0.
+        This prevents artifact-filled results (color checkers, rulers)
+        from being rescued by high scores on the real wings.
+        """
+        if result.n_wings_found == 0 or result.error is not None:
+            return -1.0
+        scores = []
+        for qname in QUADRANT_NAMES:
+            wing = result.wings.get(qname)
+            if wing is None:
+                continue
+            s = template_lib.score_mask(species, qname, wing.crop, wing.mask)
+            if s < min_per_wing:
+                return -1.0
+            scores.append(s)
+        return float(np.mean(scores)) if scores else -1.0

@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""generate_heliconius_dataset.py — Build the Heliconius_Wings training dataset.
+"""generate_heliconius_dataset.py — Build a butterfly wing training dataset.
 
-Multi-GPU pipeline that segments all Heliconius butterfly images, standardises
-wing crops to a common scale (90th-percentile reference), and produces:
+Multi-GPU pipeline that segments butterfly images for a given genus,
+applies species-template feedback to improve results, standardises wing
+crops to a common scale (90th-percentile reference), and produces:
 
   - Organised crop folders:  {output}/crops/{species_dir}/{part}/{stem}_{part}.png
   - Binary mask folders:     {output}/masks/{species_dir}/{part}/{stem}_{part}.png
@@ -12,16 +13,41 @@ wing crops to a common scale (90th-percentile reference), and produces:
 
 Usage
 -----
+    # Heliconius (default genus) — uses all available GPUs automatically
     python generate_heliconius_dataset.py \\
-        --image-root  /scratch/park/data/butterflies/images \\
+        --image-root  /path/to/Butterfly_dataset-raw \\
+        --checkpoint  /scratch/park/models/sam2.1_hiera_large.pt \\
+        --output-dir  /path/to/Heliconius-Segmented
+
+    # Single GPU only
+    python generate_heliconius_dataset.py \\
+        --image-root  /path/to/Butterfly_dataset-raw \\
+        --checkpoint  /scratch/park/models/sam2.1_hiera_large.pt \\
+        --output-dir  /path/to/Heliconius-Segmented \\
+        --gpu-ids 0
+
+    # Different genus, with metadata CSV
+    python generate_heliconius_dataset.py \\
+        --image-root  /path/to/images \\
         --metadata    dorsal_img_master_clean.csv \\
-        --checkpoint  /scratch/park/models/sam_vit_b_01ec64.pth \\
-        --output-dir  /scratch/park/data/Heliconius_Wings \\
-        --num-gpus 8 --canvas-size 512
+        --checkpoint  /scratch/park/models/sam2.1_hiera_large.pt \\
+        --output-dir  /path/to/output \\
+        --genus Ithomiinae
+
+Pipeline phases:
+  1.  Census — find all images for the genus
+  2.  Multi-GPU segmentation (SAM2 + Otsu + solidity checks)
+  2b. Template feedback — retry failures using per-species color templates
+  3.  Compute global scale factor
+  4.  Standardise & save crops
+  5.  Metadata CSV
+  6.  HTML segmentation report
+  7.  HTML analysis report
 
 The script automatically distributes work across N GPUs using
 torch.multiprocessing (spawn) and parallelises the CPU-bound standardisation
-pass with concurrent.futures.
+pass with concurrent.futures.  The --metadata flag is optional; biological
+columns are parsed from directory names when no CSV is provided.
 """
 
 import argparse
@@ -49,12 +75,20 @@ import matplotlib.pyplot as plt
 import torch
 import torch.multiprocessing as mp
 
+try:
+    from tqdm import tqdm
+    TQDM_AVAILABLE = True
+except ImportError:
+    TQDM_AVAILABLE = False
+
 # ── Local imports ────────────────────────────────────────────────────────
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path:
     sys.path.insert(0, SCRIPT_DIR)
 
-from wing_segmentation_v2 import WingSegmenter, QUADRANT_NAMES
+from wing_segmentation_v2 import (
+    WingSegmenter, QUADRANT_NAMES, SpeciesTemplateLibrary,
+)
 
 # ── Constants ────────────────────────────────────────────────────────────
 VALID_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff"}
@@ -80,6 +114,10 @@ logging.basicConfig(
     force=True,
 )
 log = logging.getLogger("heliconius_dataset")
+
+# Silence SAM2's verbose per-image logging
+logging.getLogger("sam2").setLevel(logging.WARNING)
+logging.getLogger("sam2.sam2_image_predictor").setLevel(logging.WARNING)
 
 # Ensure unbuffered stdout for conda run / piped environments
 sys.stdout.reconfigure(line_buffering=True)
@@ -214,6 +252,105 @@ def split_list(items, n):
     return [items[i * k + min(i, m):(i + 1) * k + min(i + 1, m)] for i in range(n)]
 
 
+def _fmt_duration(seconds: float) -> str:
+    """Format seconds as a human-readable string (e.g. '2h 15m 03s')."""
+    if seconds < 60:
+        return f"{seconds:.0f}s"
+    m, s = divmod(int(seconds), 60)
+    if m < 60:
+        return f"{m}m {s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h {m:02d}m {s:02d}s"
+
+
+class PhaseTimer:
+    """Track per-phase timing and estimate remaining pipeline time.
+
+    Usage::
+
+        timer = PhaseTimer(["Phase 1", "Phase 2", "Phase 3"])
+        timer.start("Phase 1")
+        ...
+        timer.end("Phase 1")
+        # logs elapsed + ETA for remaining phases
+    """
+
+    # Rough weight estimates for each phase (relative to Phase 2).
+    # These are used for the initial ETA before any phase has completed;
+    # once a phase finishes its actual time replaces the estimate.
+    _DEFAULT_WEIGHTS = {
+        "Phase 1: Census": 0.01,
+        "Phase 2: Segmentation": 1.0,
+        "Phase 2b: Template feedback": 0.15,
+        "Phase 3: Scale factor": 0.01,
+        "Phase 4: Standardise": 0.10,
+        "Phase 5: Metadata CSV": 0.01,
+        "Phase 6: HTML report": 0.02,
+        "Phase 7: Analysis report": 0.02,
+    }
+
+    def __init__(self, phases: List[str], n_images: int = 0):
+        self.phases = phases
+        self.n_images = n_images
+        self._start_times: Dict[str, float] = {}
+        self._durations: Dict[str, float] = {}
+        self._pipeline_start = time.time()
+
+    def start(self, phase: str) -> None:
+        self._start_times[phase] = time.time()
+        elapsed_total = time.time() - self._pipeline_start
+        eta = self._estimate_remaining(phase)
+        eta_str = f"  ETA remaining: ~{_fmt_duration(eta)}" if eta > 0 else ""
+        log.info("=" * 60)
+        log.info(f"{phase}  [pipeline elapsed: {_fmt_duration(elapsed_total)}]{eta_str}")
+        log.info("=" * 60)
+
+    def end(self, phase: str, extra: str = "") -> None:
+        t = time.time() - self._start_times.get(phase, time.time())
+        self._durations[phase] = t
+        msg = f"{phase} done in {_fmt_duration(t)}"
+        if extra:
+            msg += f"  ({extra})"
+        log.info(msg)
+
+    def _estimate_remaining(self, current_phase: str) -> float:
+        """Estimate time remaining after *current_phase* starts."""
+        # If we have no completed phases yet, use weight-based estimate
+        idx = self.phases.index(current_phase) if current_phase in self.phases else 0
+        remaining_phases = self.phases[idx:]  # includes current
+
+        # If we have Phase 2 actual time, scale remaining weights from it
+        completed_actual = sum(self._durations.values())
+        completed_weight = sum(
+            self._DEFAULT_WEIGHTS.get(p, 0.02)
+            for p in self.phases
+            if p in self._durations
+        )
+        remaining_weight = sum(
+            self._DEFAULT_WEIGHTS.get(p, 0.02)
+            for p in remaining_phases
+        )
+
+        if completed_weight > 0 and completed_actual > 0:
+            # Scale: remaining_time ≈ (remaining_weight / completed_weight) * completed_actual
+            return (remaining_weight / completed_weight) * completed_actual
+        return 0.0
+
+    def summary(self) -> None:
+        """Print a timing summary for all completed phases."""
+        total = time.time() - self._pipeline_start
+        log.info("-" * 60)
+        log.info("Phase timing summary:")
+        for phase in self.phases:
+            if phase in self._durations:
+                d = self._durations[phase]
+                pct = 100 * d / total if total > 0 else 0
+                log.info(f"  {phase:40s} {_fmt_duration(d):>10s}  ({pct:4.1f}%)")
+        log.info(f"  {'TOTAL':40s} {_fmt_duration(total):>10s}")
+        if self.n_images > 0:
+            log.info(f"  {'':40s} {total/self.n_images:.2f}s/image")
+
+
 def fig_to_base64(fig, dpi=100):
     buf = BytesIO()
     fig.savefig(buf, format="png", dpi=dpi, bbox_inches="tight")
@@ -246,15 +383,24 @@ def img_to_base64_png(img_bgr, max_width=128):
 #  Phase 1 — Census
 # ═════════════════════════════════════════════════════════════════════════
 
-def build_census(image_root: str, metadata_csv: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
-    """Return (census_df, meta_hel) for all Heliconius images on disk."""
+def build_census(
+    image_root: str,
+    metadata_csv: Optional[str] = None,
+    genus: str = "Heliconius",
+) -> Tuple[pd.DataFrame, Optional[pd.DataFrame]]:
+    """Return (census_df, meta_df_filtered) for all images of *genus* on disk.
+
+    If *metadata_csv* is None, meta is returned as None and downstream
+    phases that need it will gracefully degrade (biological columns filled
+    from directory names instead).
+    """
+    genus_lower = genus.lower()
     records = []
     for entry in sorted(os.scandir(image_root), key=lambda e: e.name):
         if not entry.is_dir():
             continue
         dirname = entry.name
-        # Accept folders whose name starts with "Heliconius"
-        if not dirname.lower().startswith("heliconius"):
+        if not dirname.lower().startswith(genus_lower):
             continue
         for fname in sorted(os.listdir(entry.path)):
             ext = os.path.splitext(fname)[1].lower()
@@ -268,17 +414,22 @@ def build_census(image_root: str, metadata_csv: str) -> Tuple[pd.DataFrame, pd.D
             })
 
     census_df = pd.DataFrame(records)
-    log.info(f"Filesystem census: {len(census_df)} Heliconius images in "
+    log.info(f"Filesystem census: {len(census_df)} {genus} images in "
              f"{census_df.species_dir.nunique()} folders")
 
-    # Load metadata
-    meta_df = pd.read_csv(metadata_csv, low_memory=False)
-    meta_hel = meta_df[
-        meta_df["genus"].astype(str).str.lower().str.strip() == "heliconius"
-    ].copy()
-    log.info(f"Metadata: {len(meta_hel)} Heliconius rows")
+    # Load metadata (optional)
+    meta_filtered = None
+    if metadata_csv is not None and os.path.isfile(metadata_csv):
+        meta_df = pd.read_csv(metadata_csv, low_memory=False)
+        if "genus" in meta_df.columns:
+            meta_filtered = meta_df[
+                meta_df["genus"].astype(str).str.lower().str.strip() == genus_lower
+            ].copy()
+            log.info(f"Metadata: {len(meta_filtered)} {genus} rows")
+        else:
+            log.warning("Metadata CSV has no 'genus' column — skipping metadata join")
 
-    return census_df, meta_hel
+    return census_df, meta_filtered
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -295,6 +446,7 @@ def _gpu_worker(
     checkpoint: str,
     model_type: str,
     padding: int,
+    bar_position: int = 0,
 ):
     """Segment images on one GPU; save raw crops + measurements to disk."""
     device = f"cuda:{gpu_id}"
@@ -312,6 +464,24 @@ def _gpu_worker(
     results_meta = []
     total = len(paths)
     t0 = time.time()
+    n_ok = 0
+
+    # Set up progress bar (tqdm if available + interactive terminal)
+    use_tqdm = TQDM_AVAILABLE and sys.stdout.isatty()
+    pbar = None
+    if use_tqdm:
+        pbar = tqdm(
+            total=total,
+            desc=f"GPU {gpu_id}",
+            position=bar_position,
+            leave=True,
+            bar_format=(
+                "{l_bar}{bar}| {n_fmt}/{total_fmt} "
+                "[{elapsed}<{remaining}, {rate_fmt}, "
+                "success={postfix[0]}/{postfix[1]}]"
+            ),
+            postfix=[0, 0],  # [n_success, n_processed]
+        )
 
     for idx, path in enumerate(paths):
         result = segmenter.segment_image(path)
@@ -330,7 +500,9 @@ def _gpu_worker(
             "error": result.error,
             "image_h": int(result.image_shape[0]),
             "image_w": int(result.image_shape[1]),
-            "success": result.n_wings_found == 4 and result.error is None,
+            "success": result.n_wings_found >= 3 and result.error is None,
+            "complete": result.n_wings_found == 4 and result.error is None,
+            "confidence": result.confidence,
             "condition": cond,
         }
 
@@ -401,12 +573,18 @@ def _gpu_worker(
                 )
 
         results_meta.append(meta)
+        if meta["success"]:
+            n_ok += 1
 
-        if (idx + 1) % 100 == 0 or idx == total - 1:
+        # Update progress
+        if pbar is not None:
+            pbar.postfix[0] = n_ok
+            pbar.postfix[1] = idx + 1
+            pbar.update(1)
+        elif (idx + 1) % 100 == 0 or idx == total - 1:
             elapsed = time.time() - t0
             rate = (idx + 1) / elapsed
             eta = (total - idx - 1) / rate if rate > 0 else 0
-            n_ok = sum(1 for r in results_meta if r["success"])
             print(
                 f"[GPU {gpu_id}] {idx + 1:5d}/{total} "
                 f"({100 * (idx + 1) / total:.0f}%) "
@@ -416,6 +594,9 @@ def _gpu_worker(
                 flush=True,
             )
 
+    if pbar is not None:
+        pbar.close()
+
     with open(measurement_file, "w") as f:
         for m in measurements:
             f.write(json.dumps(m) + "\n")
@@ -423,12 +604,171 @@ def _gpu_worker(
         for r in results_meta:
             f.write(json.dumps(r) + "\n")
 
-    n_ok = sum(1 for r in results_meta if r["success"])
     print(
         f"[GPU {gpu_id}] DONE: {total} images, {n_ok} successes "
         f"({100 * n_ok / max(total, 1):.1f}%) in {time.time() - t0:.0f}s",
         flush=True,
     )
+
+
+# ═════════════════════════════════════════════════════════════════════════
+#  Phase 2b — Template feedback (single-GPU retry pass)
+# ═════════════════════════════════════════════════════════════════════════
+
+def _reconstruct_result(rmeta: dict, raw_dir: str) -> "SegmentationResult":
+    """Rebuild a SegmentationResult from saved JSONL metadata + crop files.
+
+    This avoids re-running segmentation just to get the mask arrays —
+    the GPU workers already saved crop PNGs and mask PNGs to disk.
+    """
+    from wing_segmentation_v2 import WingResult, SegmentationResult
+
+    path = rmeta["path"]
+    species_dir = rmeta["species_dir"]
+    stem = rmeta["stem"]
+    img_h, img_w = rmeta["image_h"], rmeta["image_w"]
+
+    wings: Dict[str, Optional["WingResult"]] = {}
+    for qname in QUADRANT_NAMES:
+        suffix = PART_SUFFIX[qname]
+        crop_path = os.path.join(raw_dir, species_dir, qname,
+                                 f"{stem}_{suffix}.png")
+        mask_path = os.path.join(raw_dir, species_dir, qname,
+                                 f"{stem}_{suffix}_mask.png")
+        if not os.path.isfile(crop_path) or not os.path.isfile(mask_path):
+            wings[qname] = None
+            continue
+        crop = cv2.imread(crop_path)
+        mask_raw = cv2.imread(mask_path, cv2.IMREAD_GRAYSCALE)
+        if crop is None or mask_raw is None:
+            wings[qname] = None
+            continue
+        mask = mask_raw > 127
+        ys, xs = np.where(mask)
+        if len(ys) == 0:
+            wings[qname] = None
+            continue
+        bbox = (int(xs.min()), int(ys.min()),
+                int(xs.max()) + 1, int(ys.max()) + 1)
+        cx, cy = float(xs.mean()), float(ys.mean())
+        wings[qname] = WingResult(
+            name=qname, crop=crop, mask=mask,
+            bbox=bbox, centroid=(cx, cy), area=int(mask.sum()),
+        )
+
+    n_found = sum(1 for w in wings.values() if w is not None)
+    return SegmentationResult(
+        path=path,
+        image_shape=(img_h, img_w),
+        wings=wings,
+        n_wings_found=n_found,
+        elapsed_ms=rmeta.get("elapsed_ms", 0.0),
+        error=rmeta.get("error"),
+        confidence=rmeta.get("confidence", n_found / 4.0),
+    )
+
+
+def run_template_feedback(
+    result_files: List[str],
+    raw_dir: str,
+    checkpoint: str,
+    model_type: str,
+    device: str,
+    padding: int,
+) -> int:
+    """Run the species-template feedback pass over initial results.
+
+    Reconstructs SegmentationResult objects from saved crop/mask files
+    (no re-segmentation needed), then retries only failures and outliers.
+
+    Returns the number of images improved.
+    """
+    # Load all initial results metadata
+    all_results_meta: List[dict] = []
+    file_indices: List[int] = []  # which result_file each came from
+    for fi, rf in enumerate(result_files):
+        with open(rf) as f:
+            for line in f:
+                all_results_meta.append(json.loads(line))
+                file_indices.append(fi)
+
+    log.info(f"Template feedback: {len(all_results_meta)} images from "
+             f"{len(result_files)} GPU workers")
+
+    # Reconstruct SegmentationResult objects from saved crops + masks
+    # (fast — just reads PNGs from disk, no GPU work)
+    t0 = time.time()
+    pass1_results = []
+    for idx, rmeta in enumerate(all_results_meta):
+        result = _reconstruct_result(rmeta, raw_dir)
+        pass1_results.append(result)
+    log.info(f"Reconstructed {len(pass1_results)} results from disk "
+             f"in {time.time() - t0:.1f}s")
+
+    # Init segmenter for the retry pass only
+    segmenter = WingSegmenter(
+        checkpoint=checkpoint, model_type=model_type,
+        device=device, padding=padding,
+    )
+
+    # Run template feedback (only re-segments failures + outliers)
+    pass2_results, template_lib = segmenter.segment_with_template_feedback(
+        pass1_results,
+        min_template_corr=0.3,
+        retry_below_wings=4,
+        verbose=True,
+    )
+
+    # Find improved results and re-save crops + update metadata
+    n_improved = 0
+    for idx, (r1, r2) in enumerate(zip(pass1_results, pass2_results)):
+        if r2 is r1:
+            continue  # not improved
+        n_improved += 1
+        rmeta = all_results_meta[idx]
+        species_dir = rmeta["species_dir"]
+        stem = rmeta["stem"]
+
+        # Update metadata
+        rmeta["n_wings"] = r2.n_wings_found
+        rmeta["success"] = r2.n_wings_found >= 3 and r2.error is None
+        rmeta["complete"] = r2.n_wings_found == 4 and r2.error is None
+        rmeta["confidence"] = r2.confidence
+        rmeta["error"] = r2.error
+        rmeta["template_improved"] = True
+
+        # Re-save crops
+        if rmeta["success"]:
+            for qname in QUADRANT_NAMES:
+                wing = r2.wings[qname]
+                if wing is None:
+                    continue
+                suffix = PART_SUFFIX[qname]
+                part_raw_dir = os.path.join(raw_dir, species_dir, qname)
+                os.makedirs(part_raw_dir, exist_ok=True)
+
+                crop_fname = f"{stem}_{suffix}.png"
+                mask_fname = f"{stem}_{suffix}_mask.png"
+                cv2.imwrite(os.path.join(part_raw_dir, crop_fname), wing.crop)
+                cv2.imwrite(
+                    os.path.join(part_raw_dir, mask_fname),
+                    wing.mask.astype(np.uint8) * 255,
+                )
+
+    # Rewrite result files with updated metadata
+    per_file: Dict[int, List[dict]] = defaultdict(list)
+    for idx, rmeta in enumerate(all_results_meta):
+        per_file[file_indices[idx]].append(rmeta)
+
+    for fi, rf in enumerate(result_files):
+        with open(rf, "w") as f:
+            for rmeta in per_file[fi]:
+                f.write(json.dumps(rmeta) + "\n")
+
+    n_success = sum(1 for r in all_results_meta if r["success"])
+    log.info(f"Template feedback: {n_improved} images improved, "
+             f"{n_success}/{len(all_results_meta)} total successes")
+    return n_improved
 
 
 # ═════════════════════════════════════════════════════════════════════════
@@ -573,7 +913,7 @@ def standardise_all(
 def generate_metadata_csv(
     result_files: List[str],
     census_df: pd.DataFrame,
-    meta_hel: pd.DataFrame,
+    meta_hel: Optional[pd.DataFrame],
     output_dir: str,
     global_scale: float,
     canvas_size: Tuple[int, int],
@@ -588,14 +928,17 @@ def generate_metadata_csv(
                 all_results.append(json.loads(line))
     results_df = pd.DataFrame(all_results)
 
-    # Join results ← metadata on filename
-    merged = results_df.merge(
-        meta_hel,
-        left_on="filename",
-        right_on="filename",
-        how="left",
-        suffixes=("", "_meta"),
-    )
+    # Join results ← metadata on filename (if metadata available)
+    if meta_hel is not None:
+        merged = results_df.merge(
+            meta_hel,
+            left_on="filename",
+            right_on="filename",
+            how="left",
+            suffixes=("", "_meta"),
+        )
+    else:
+        merged = results_df.copy()
 
     # Fill missing biological columns from species_dir
     merged = _fill_from_species_dir(merged)
@@ -608,8 +951,8 @@ def generate_metadata_csv(
         "Brood", "Cross_Type", "Stage",
     ]
     seg_cols = [
-        "success", "n_wings", "elapsed_ms", "condition",
-        "image_h", "image_w",
+        "success", "complete", "n_wings", "confidence",
+        "elapsed_ms", "condition", "image_h", "image_w",
     ]
     file_cols = [
         "filename", "species_dir", "path", "stem",
@@ -705,7 +1048,7 @@ def generate_segmentation_html(
     result_files: List[str],
     raw_dir: str,
     output_dir: str,
-    meta_hel: pd.DataFrame,
+    meta_hel: Optional[pd.DataFrame],
     census_df: pd.DataFrame,
     gallery_per_subspecies: int = 3,
 ):
@@ -718,11 +1061,16 @@ def generate_segmentation_html(
                 all_results.append(json.loads(line))
     results_df = pd.DataFrame(all_results)
 
-    # Merge with metadata to get subspecies
-    merged = results_df.merge(
-        meta_hel[["filename", "species", "subspecies", "Taxonomic_Name", "Sex"]],
-        on="filename", how="left",
-    )
+    # Merge with metadata to get subspecies (if available)
+    if meta_hel is not None:
+        meta_cols = [c for c in ["filename", "species", "subspecies",
+                                  "Taxonomic_Name", "Sex"]
+                     if c in meta_hel.columns]
+        merged = results_df.merge(
+            meta_hel[meta_cols], on="filename", how="left",
+        )
+    else:
+        merged = results_df.copy()
     merged = _fill_from_species_dir(merged)
     merged["subspecies"] = merged["subspecies"].fillna("unknown")
     # Full taxon label for grouping: species + subspecies
@@ -863,7 +1211,7 @@ def generate_segmentation_html(
 def generate_analysis_html(
     result_files: List[str],
     census_df: pd.DataFrame,
-    meta_hel: pd.DataFrame,
+    meta_hel: Optional[pd.DataFrame],
     output_dir: str,
     global_scale: float,
     canvas_size: Tuple[int, int],
@@ -876,12 +1224,16 @@ def generate_analysis_html(
                 all_results.append(json.loads(line))
     results_df = pd.DataFrame(all_results)
 
-    # Merge with metadata
-    merged = results_df.merge(
-        meta_hel[["filename", "species", "subspecies", "genus",
-                   "Sex", "hybrid_stat", "mimic_group", "Locality"]],
-        on="filename", how="left",
-    )
+    # Merge with metadata (if available)
+    if meta_hel is not None:
+        meta_cols = [c for c in ["filename", "species", "subspecies", "genus",
+                                  "Sex", "hybrid_stat", "mimic_group", "Locality"]
+                     if c in meta_hel.columns]
+        merged = results_df.merge(
+            meta_hel[meta_cols], on="filename", how="left",
+        )
+    else:
+        merged = results_df.copy()
     merged = _fill_from_species_dir(merged)
     merged["subspecies"] = merged["subspecies"].fillna("unknown")
 
@@ -1143,14 +1495,19 @@ def main():
     )
     parser.add_argument("--image-root", required=True,
                         help="Root directory containing species image folders")
-    parser.add_argument("--metadata", required=True,
-                        help="Path to dorsal_img_master_clean.csv")
+    parser.add_argument("--metadata", default=None,
+                        help="Path to dorsal_img_master_clean.csv (optional — "
+                             "biological columns will be parsed from directory "
+                             "names if not provided)")
     parser.add_argument("--checkpoint", required=True,
-                        help="Path to SAM checkpoint (.pth)")
+                        help="Path to SAM/SAM2 checkpoint (.pth/.pt)")
     parser.add_argument("--output-dir", required=True,
                         help="Output directory for the dataset")
-    parser.add_argument("--model-type", default="vit_b",
-                        help="SAM model type")
+    parser.add_argument("--model-type", default="sam2_hiera_large",
+                        help="SAM model type: sam2_hiera_large (recommended), "
+                             "sam2_hiera_base_plus, or legacy vit_b/vit_l/vit_h")
+    parser.add_argument("--genus", default="Heliconius",
+                        help="Genus to filter for (directory name prefix)")
     parser.add_argument("--gpu-ids", type=str, default=None,
                         help="Comma-separated GPU device IDs (e.g. --gpu-ids 0,1,2,3). "
                              "Defaults to all available GPUs.")
@@ -1168,6 +1525,18 @@ def main():
                         help="CPU workers for the standardisation pass")
     parser.add_argument("--keep-raw", action="store_true",
                         help="Keep the raw (unstandardised) crops directory")
+    parser.add_argument("--no-template-feedback", action="store_true",
+                        help="Skip the template feedback retry pass")
+    parser.add_argument("--template-device", default=None,
+                        help="GPU device for template feedback pass "
+                             "(default: first GPU from --gpu-ids)")
+    parser.add_argument("--resume", action="store_true",
+                        help="Resume a partial run — skip images already in "
+                             "_tmp/results_gpu*.jsonl from a previous Phase 2")
+    parser.add_argument("--workers-per-gpu", type=int, default=4,
+                        help="Number of parallel worker processes per GPU. "
+                             "SAM2 uses ~2.6 GB VRAM; set to 4-6 on 24 GB GPUs "
+                             "to overlap CPU post-processing with GPU inference.")
     args = parser.parse_args()
 
     canvas_size = (args.canvas_size, args.canvas_size)
@@ -1188,21 +1557,49 @@ def main():
     os.makedirs(raw_dir, exist_ok=True)
     os.makedirs(tmp_dir, exist_ok=True)
 
+    # ── Set up phase timer ──────────────────────────────────────────────
+    phase_names = [
+        "Phase 1: Census",
+        "Phase 2: Segmentation",
+    ]
+    if not args.no_template_feedback:
+        phase_names.append("Phase 2b: Template feedback")
+    phase_names += [
+        "Phase 3: Scale factor",
+        "Phase 4: Standardise",
+        "Phase 5: Metadata CSV",
+        "Phase 6: HTML report",
+        "Phase 7: Analysis report",
+    ]
+
     # ── Phase 1: Census ──────────────────────────────────────────────────
+    # (timer created after census so we know n_images)
+    census_t0 = time.time()
     log.info("=" * 60)
     log.info("Phase 1: Census")
     log.info("=" * 60)
-    census_df, meta_hel = build_census(args.image_root, args.metadata)
+    census_df, meta_hel = build_census(
+        args.image_root, args.metadata, genus=args.genus,
+    )
     all_paths = census_df["full_path"].tolist()
-    log.info(f"Total Heliconius images to process: {len(all_paths)}")
+    log.info(f"Total {args.genus} images to process: {len(all_paths)}")
+
+    timer = PhaseTimer(phase_names, n_images=len(all_paths))
+    timer._pipeline_start = census_t0  # include census time
+    timer._start_times["Phase 1: Census"] = census_t0
+    timer.end("Phase 1: Census", extra=f"{len(all_paths)} images found")
 
     # ── Pre-select gallery candidates ────────────────────────────────────
     # Sample up to gallery_per_subspecies images per subspecies-folder
-    merged_for_gallery = census_df.merge(
-        meta_hel[["filename", "subspecies"]],
-        on="filename", how="left",
-    )
-    merged_for_gallery["subspecies"] = merged_for_gallery["subspecies"].fillna("unknown")
+    if meta_hel is not None and "subspecies" in meta_hel.columns:
+        merged_for_gallery = census_df.merge(
+            meta_hel[["filename", "subspecies"]],
+            on="filename", how="left",
+        )
+        merged_for_gallery["subspecies"] = merged_for_gallery["subspecies"].fillna("unknown")
+    else:
+        merged_for_gallery = census_df.copy()
+        merged_for_gallery["subspecies"] = "unknown"
     merged_for_gallery["taxon"] = (
         merged_for_gallery["species_dir"] + "|" + merged_for_gallery["subspecies"]
     )
@@ -1216,68 +1613,139 @@ def main():
     log.info(f"Gallery candidates: {len(gallery_paths)}")
 
     # ── Phase 2: Multi-GPU segmentation ──────────────────────────────────
-    log.info("=" * 60)
-    log.info(f"Phase 2: Multi-GPU segmentation (GPUs {gpu_ids})")
-    log.info("=" * 60)
+    timer.start("Phase 2: Segmentation")
 
-    n_gpus = min(len(gpu_ids), len(all_paths))
-    active_gpu_ids = gpu_ids[:n_gpus]
-    chunks = split_list(all_paths, n_gpus)
-
-    # Write paths + gallery files for each worker
-    paths_files = []
-    gallery_files = []
-    measurement_files = []
-    result_files = []
-    for i in range(n_gpus):
-        pf = os.path.join(tmp_dir, f"paths_gpu{i}.txt")
-        with open(pf, "w") as f:
-            f.write("\n".join(chunks[i]))
-        paths_files.append(pf)
-
-        gf = os.path.join(tmp_dir, f"gallery_gpu{i}.json")
-        worker_gallery = [p for p in chunks[i] if p in gallery_paths]
-        with open(gf, "w") as f:
-            json.dump(worker_gallery, f)
-        gallery_files.append(gf)
-
-        measurement_files.append(os.path.join(tmp_dir, f"measurements_gpu{i}.jsonl"))
-        result_files.append(os.path.join(tmp_dir, f"results_gpu{i}.jsonl"))
-
-    mp.set_start_method("spawn", force=True)
-    t_seg_start = time.time()
-
-    processes = []
-    for i in range(n_gpus):
-        p = mp.Process(
-            target=_gpu_worker,
-            args=(
-                active_gpu_ids[i],
-                paths_files[i],
-                raw_dir,
-                measurement_files[i],
-                result_files[i],
-                gallery_files[i],
-                args.checkpoint,
-                args.model_type,
-                args.padding,
-            ),
+    # --resume: collect already-processed paths from previous result files
+    prev_result_files = []   # result JSONL files from a prior run
+    prev_measurement_files = []
+    done_paths: set = set()
+    if args.resume:
+        import glob as _glob
+        # Support both old (results_gpu*.jsonl) and new (results_w*.jsonl) naming
+        prev_rf_paths = sorted(
+            _glob.glob(os.path.join(tmp_dir, "results_gpu*.jsonl"))
+            + _glob.glob(os.path.join(tmp_dir, "results_w*.jsonl"))
         )
-        p.start()
-        processes.append(p)
-        log.info(f"  Started worker on GPU {active_gpu_ids[i]} ({len(chunks[i])} images)")
+        for rf in prev_rf_paths:
+            try:
+                with open(rf) as f:
+                    for line in f:
+                        r = json.loads(line)
+                        done_paths.add(r["path"])
+                prev_result_files.append(rf)
+            except Exception as e:
+                log.warning(f"Ignoring corrupt result file {rf}: {e}")
+        prev_measurement_files = sorted(
+            _glob.glob(os.path.join(tmp_dir, "measurements_gpu*.jsonl"))
+            + _glob.glob(os.path.join(tmp_dir, "measurements_w*.jsonl"))
+        )
+        if done_paths:
+            log.info(f"--resume: found {len(done_paths)} already-processed images "
+                      f"in {len(prev_result_files)} result files — skipping them")
 
-    for p in processes:
-        p.join()
+    remaining_paths = [p for p in all_paths if p not in done_paths]
 
-    seg_time = time.time() - t_seg_start
-    log.info(f"Segmentation complete in {seg_time:.0f}s "
-             f"({len(all_paths)/seg_time:.1f} img/s across {n_gpus} GPUs)")
+    if not remaining_paths:
+        log.info("All images already processed — skipping Phase 2 GPU work")
+        # Reuse existing files
+        result_files = prev_result_files
+        measurement_files = prev_measurement_files
+    else:
+        n_gpus = min(len(gpu_ids), len(remaining_paths))
+        active_gpu_ids = gpu_ids[:n_gpus]
+        wpg = args.workers_per_gpu  # workers per GPU
+        n_workers = n_gpus * wpg
+        # Split images across ALL workers (not just GPUs)
+        chunks = split_list(remaining_paths, n_workers)
+
+        # Use a new file index offset so we don't overwrite previous results
+        idx_offset = len(prev_result_files) if args.resume else 0
+
+        # Write paths + gallery files for each worker
+        paths_files = []
+        gallery_files = []
+        new_measurement_files = []
+        new_result_files = []
+        worker_gpu_map = []  # which GPU each worker uses
+        for i in range(n_workers):
+            fi = i + idx_offset
+            gpu_idx = i // wpg  # round-robin: workers 0..wpg-1 → GPU 0, etc.
+            worker_gpu_map.append(active_gpu_ids[gpu_idx])
+
+            pf = os.path.join(tmp_dir, f"paths_w{fi}.txt")
+            with open(pf, "w") as f:
+                f.write("\n".join(chunks[i]))
+            paths_files.append(pf)
+
+            gf = os.path.join(tmp_dir, f"gallery_w{fi}.json")
+            worker_gallery = [p for p in chunks[i] if p in gallery_paths]
+            with open(gf, "w") as f:
+                json.dump(worker_gallery, f)
+            gallery_files.append(gf)
+
+            new_measurement_files.append(os.path.join(tmp_dir, f"measurements_w{fi}.jsonl"))
+            new_result_files.append(os.path.join(tmp_dir, f"results_w{fi}.jsonl"))
+
+        mp.set_start_method("spawn", force=True)
+        t_seg_start = time.time()
+
+        if wpg > 1:
+            log.info(f"Launching {n_workers} workers ({wpg} per GPU × {n_gpus} GPUs)")
+
+        processes = []
+        for i in range(n_workers):
+            fi = i + idx_offset
+            p = mp.Process(
+                target=_gpu_worker,
+                args=(
+                    worker_gpu_map[i],
+                    paths_files[i],
+                    raw_dir,
+                    new_measurement_files[i],
+                    new_result_files[i],
+                    gallery_files[i],
+                    args.checkpoint,
+                    args.model_type,
+                    args.padding,
+                    i,  # bar_position for tqdm
+                ),
+            )
+            p.start()
+            processes.append(p)
+            log.info(f"  Worker {fi} → GPU {worker_gpu_map[i]} ({len(chunks[i])} images)")
+
+        for p in processes:
+            p.join()
+
+        seg_time = time.time() - t_seg_start
+        rate = len(remaining_paths) / seg_time if seg_time > 0 else 0
+        log.info(f"New segmentation: {len(remaining_paths)} images at {rate:.1f} img/s")
+
+        # Merge previous + new file lists for downstream phases
+        result_files = prev_result_files + new_result_files
+        measurement_files = prev_measurement_files + new_measurement_files
+
+    timer.end("Phase 2: Segmentation",
+              extra=f"{len(all_paths)} total, {len(remaining_paths)} new")
+
+    # ── Phase 2b: Template feedback ─────────────────────────────────────
+    if not args.no_template_feedback:
+        timer.start("Phase 2b: Template feedback")
+        tf_device = args.template_device or f"cuda:{active_gpu_ids[0]}"
+        n_improved = run_template_feedback(
+            result_files, raw_dir,
+            checkpoint=args.checkpoint,
+            model_type=args.model_type,
+            device=tf_device,
+            padding=args.padding,
+        )
+        timer.end("Phase 2b: Template feedback",
+                   extra=f"{n_improved} images improved")
+    else:
+        log.info("Skipping template feedback pass (--no-template-feedback)")
 
     # ── Phase 3: Compute scale factor ────────────────────────────────────
-    log.info("=" * 60)
-    log.info("Phase 3: Compute global scale factor")
-    log.info("=" * 60)
+    timer.start("Phase 3: Scale factor")
     global_scale = compute_global_scale(
         measurement_files, canvas_size, args.margin, args.percentile,
     )
@@ -1293,42 +1761,39 @@ def main():
     }
     with open(os.path.join(output_dir, "scale_info.json"), "w") as f:
         json.dump(scale_info, f, indent=2)
+    timer.end("Phase 3: Scale factor")
 
     # ── Phase 4: Standardise & save ──────────────────────────────────────
-    log.info("=" * 60)
-    log.info("Phase 4: Standardise & save crops")
-    log.info("=" * 60)
+    timer.start("Phase 4: Standardise")
     n_crops = standardise_all(
         raw_dir, output_dir, result_files,
         global_scale, canvas_size, args.std_workers,
     )
+    timer.end("Phase 4: Standardise", extra=f"{n_crops} crops")
 
     # ── Phase 5: Metadata CSV ────────────────────────────────────────────
-    log.info("=" * 60)
-    log.info("Phase 5: Generate metadata CSV")
-    log.info("=" * 60)
+    timer.start("Phase 5: Metadata CSV")
     success_df, results_df = generate_metadata_csv(
         result_files, census_df, meta_hel,
         output_dir, global_scale, canvas_size,
     )
+    timer.end("Phase 5: Metadata CSV", extra=f"{len(success_df)} successes")
 
     # ── Phase 6: HTML segmentation report ────────────────────────────────
-    log.info("=" * 60)
-    log.info("Phase 6: HTML segmentation report")
-    log.info("=" * 60)
+    timer.start("Phase 6: HTML report")
     generate_segmentation_html(
         result_files, raw_dir, output_dir, meta_hel, census_df,
         args.gallery_per_subspecies,
     )
+    timer.end("Phase 6: HTML report")
 
     # ── Phase 7: HTML analysis report ────────────────────────────────────
-    log.info("=" * 60)
-    log.info("Phase 7: HTML dataset analysis report")
-    log.info("=" * 60)
+    timer.start("Phase 7: Analysis report")
     generate_analysis_html(
         result_files, census_df, meta_hel,
         output_dir, global_scale, canvas_size,
     )
+    timer.end("Phase 7: Analysis report")
 
     # ── Cleanup ──────────────────────────────────────────────────────────
     if not args.keep_raw:
@@ -1353,7 +1818,7 @@ def main():
     log.info("DONE")
     log.info("=" * 60)
     log.info(f"  Images processed:  {n_total:,}")
-    log.info(f"  Successful (4/4):  {n_success:,} ({100*n_success/n_total:.1f}%)")
+    log.info(f"  Successful (>=3):  {n_success:,} ({100*n_success/n_total:.1f}%)")
     log.info(f"  Wing crops saved:  {n_crops:,}")
     log.info(f"  Global scale:      {global_scale:.4f}")
     log.info(f"  Canvas size:       {canvas_size[0]}×{canvas_size[1]}")
@@ -1366,6 +1831,7 @@ def main():
     log.info(f"    wing_segmentation_report.html")
     log.info(f"    dataset_analysis.html")
     log.info(f"    scale_info.json")
+    timer.summary()
 
 
 if __name__ == "__main__":
